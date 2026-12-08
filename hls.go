@@ -36,6 +36,7 @@ const (
 )
 
 type probeInfo struct {
+	width    int
 	height   int
 	duration float64 // 초
 	hasAudio bool
@@ -67,67 +68,48 @@ var nvencAvailable = sync.OnceValue(func() bool {
 	return cmd.Run() == nil
 })
 
-// gpu가 true면 1080p 미만은 h264_nvenc, 1080p는 libx264로 인코딩한다.
-func buildArgs(input, outDir string, info probeInfo, gpu bool) []string {
-	rs := pickRenditions(info.height)
-	n := len(rs)
-
-	filter := fmt.Sprintf("[0:v]split=%d", n)
-	for i := range rs {
-		filter += fmt.Sprintf("[s%d]", i)
-	}
-	for i, r := range rs {
-		filter += fmt.Sprintf(";[s%d]scale=-2:%d[v%d]", i, r.height, i)
-	}
-
-	args := []string{"-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-i", input, "-filter_complex", filter}
-	for i := range rs {
-		args = append(args, "-map", fmt.Sprintf("[v%d]", i))
-		if info.hasAudio {
-			args = append(args, "-map", "0:a:0")
-		}
-	}
-
-	args = append(args,
+// 화질 1개를 인코딩하는 ffmpeg 인자. 원래 hls.sh처럼 화질마다 ffmpeg를 따로 실행한다
+// (한 번에 여러 화질을 인코딩하면 NVENC 혼용 시 일부 영상의 후반부 음성이 기계음처럼 깨졌다).
+// gpu가 true이고 1080p 미만이면 h264_nvenc, 아니면 libx264.
+func buildArgs(input, outDir string, r rendition, hasAudio, gpu bool) []string {
+	name := fmt.Sprintf("%dp", r.height)
+	args := []string{"-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-i", input,
+		"-map", "0:v:0", "-vf", fmt.Sprintf("scale=-2:%d", r.height),
 		"-profile:v", "high",
-		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", keyframeSeconds))
-	for i, r := range rs {
-		s := func(opt string) string { return fmt.Sprintf("-%s:v:%d", opt, i) }
-		if gpu && r.height < cpuMinHeight {
-			args = append(args, s("c"), "h264_nvenc", s("preset"), "p5", s("rc"), "vbr",
-				s("spatial-aq"), "1", s("forced-idr"), "1")
-		} else {
-			args = append(args, s("c"), "libx264", s("preset"), "medium", s("sc_threshold"), "0")
-		}
-		args = append(args,
-			fmt.Sprintf("-b:v:%d", i), fmt.Sprintf("%dk", r.vBitrate),
-			fmt.Sprintf("-maxrate:v:%d", i), fmt.Sprintf("%dk", int(float64(r.vBitrate)*maxrateRatio)),
-			fmt.Sprintf("-bufsize:v:%d", i), fmt.Sprintf("%dk", int(float64(r.vBitrate)*bufsizeRatio)))
+		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", keyframeSeconds)}
+	if gpu && r.height < cpuMinHeight {
+		args = append(args, "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+			"-spatial-aq", "1", "-forced-idr", "1")
+	} else {
+		args = append(args, "-c:v", "libx264", "-preset", "medium", "-sc_threshold", "0")
 	}
-
-	if info.hasAudio {
-		args = append(args, "-c:a", "aac", "-ar", "48000")
-		for i, r := range rs {
-			args = append(args, fmt.Sprintf("-b:a:%d", i), fmt.Sprintf("%dk", r.aBitrate))
-		}
+	args = append(args,
+		"-b:v", fmt.Sprintf("%dk", r.vBitrate),
+		"-maxrate", fmt.Sprintf("%dk", int(float64(r.vBitrate)*maxrateRatio)),
+		"-bufsize", fmt.Sprintf("%dk", int(float64(r.vBitrate)*bufsizeRatio)))
+	if hasAudio {
+		args = append(args, "-map", "0:a:0", "-c:a", "aac", "-ar", "48000", "-b:a", fmt.Sprintf("%dk", r.aBitrate))
 	}
-
-	var streamMap []string
-	for i, r := range rs {
-		if info.hasAudio {
-			streamMap = append(streamMap, fmt.Sprintf("v:%d,a:%d,name:%dp", i, i, r.height))
-		} else {
-			streamMap = append(streamMap, fmt.Sprintf("v:%d,name:%dp", i, r.height))
-		}
-	}
-
 	return append(args,
 		"-f", "hls", "-hls_time", strconv.Itoa(segmentSeconds), "-hls_playlist_type", "vod",
 		"-hls_flags", "independent_segments",
-		"-hls_segment_filename", filepath.Join(outDir, "%v_%03d.ts"),
-		"-master_pl_name", "playlist.m3u8",
-		"-var_stream_map", strings.Join(streamMap, " "),
-		filepath.Join(outDir, "%v.m3u8"))
+		"-hls_segment_filename", filepath.Join(outDir, name+"_%03d.ts"),
+		filepath.Join(outDir, name+".m3u8"))
+}
+
+// 마스터 플레이리스트(playlist.m3u8) 내용. 폭은 scale=-2와 같은 방식(짝수 반올림)으로 계산한다.
+func masterPlaylist(info probeInfo, rs []rendition) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
+	for _, r := range rs {
+		bw := int(float64(r.vBitrate)*maxrateRatio) * 1000
+		if info.hasAudio {
+			bw += r.aBitrate * 1000
+		}
+		w := (info.width*r.height + info.height) / (2 * info.height) * 2
+		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%dx%d\n%dp.m3u8\n", bw, w, r.height, r.height)
+	}
+	return b.String()
 }
 
 // PATH의 ffmpeg/ffprobe를 우선 쓰고, 없으면 exe와 같은 폴더에서 찾는다.
@@ -149,7 +131,7 @@ func tool(name string) string {
 
 func probe(ctx context.Context, input string) (probeInfo, error) {
 	cmd := exec.CommandContext(ctx, tool("ffprobe"), "-v", "error",
-		"-show_entries", "stream=codec_type,height:format=duration", "-of", "json", input)
+		"-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", input)
 	hideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -158,6 +140,7 @@ func probe(ctx context.Context, input string) (probeInfo, error) {
 	var res struct {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
+			Width     int    `json:"width"`
 			Height    int    `json:"height"`
 		} `json:"streams"`
 		Format struct {
@@ -172,7 +155,7 @@ func probe(ctx context.Context, input string) (probeInfo, error) {
 		switch s.CodecType {
 		case "video":
 			if info.height == 0 {
-				info.height = s.Height
+				info.width, info.height = s.Width, s.Height
 			}
 		case "audio":
 			info.hasAudio = true
@@ -196,22 +179,42 @@ func convert(ctx context.Context, input string, onProgress func(float64)) (strin
 		return "", err
 	}
 
-	cmd := exec.CommandContext(ctx, tool("ffmpeg"), buildArgs(input, outDir, info, nvencAvailable())...)
+	rs := pickRenditions(info.height)
+	gpu := nvencAvailable()
+	for i, r := range rs {
+		err := runFFmpeg(ctx, buildArgs(input, outDir, r, info.hasAudio, gpu), func(t float64) {
+			if info.duration > 0 {
+				onProgress((float64(i) + min(t/info.duration, 1)) / float64(len(rs)))
+			}
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "playlist.m3u8"), []byte(masterPlaylist(info, rs)), 0o644); err != nil {
+		return "", err
+	}
+	return outDir, nil
+}
+
+// ffmpeg를 실행하고 -progress 출력에서 처리한 시간(초)을 onTime으로 알린다.
+func runFFmpeg(ctx context.Context, args []string, onTime func(float64)) error {
+	cmd := exec.CommandContext(ctx, tool("ffmpeg"), args...)
 	hideWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("ffmpeg 실행 실패: %w", err)
+		return fmt.Errorf("ffmpeg 실행 실패: %w", err)
 	}
 	sc := bufio.NewScanner(stdout)
 	for sc.Scan() {
-		if v, ok := strings.CutPrefix(sc.Text(), "out_time_us="); ok && info.duration > 0 {
+		if v, ok := strings.CutPrefix(sc.Text(), "out_time_us="); ok {
 			if us, err := strconv.ParseFloat(v, 64); err == nil {
-				onProgress(min(us/1e6/info.duration, 1))
+				onTime(us / 1e6)
 			}
 		}
 	}
@@ -220,7 +223,7 @@ func convert(ctx context.Context, input string, onProgress func(float64)) (strin
 		if len(msg) > 500 {
 			msg = msg[len(msg)-500:]
 		}
-		return "", fmt.Errorf("ffmpeg 오류: %v\n%s", err, msg)
+		return fmt.Errorf("ffmpeg 오류: %v\n%s", err, msg)
 	}
-	return outDir, nil
+	return nil
 }

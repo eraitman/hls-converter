@@ -21,8 +21,8 @@ func TestPickRenditionsSkipsUpscale(t *testing.T) {
 }
 
 func TestBuildArgsNoAudio(t *testing.T) {
-	args := strings.Join(buildArgs("in.mp4", "out", probeInfo{height: 1080}, false), " ")
-	if strings.Contains(args, "0:a") || strings.Contains(args, "a:0") {
+	args := strings.Join(buildArgs("in.mp4", "out", renditions[0], false, false), " ")
+	if strings.Contains(args, "0:a") || strings.Contains(args, "-c:a") {
 		t.Fatalf("오디오 없는 입력에 오디오 매핑이 들어감: %s", args)
 	}
 }
@@ -52,6 +52,9 @@ func TestConvertEndToEnd(t *testing.T) {
 	if !strings.Contains(m, "480p.m3u8") || !strings.Contains(m, "720p.m3u8") || strings.Contains(m, "1080p") {
 		t.Fatalf("마스터 플레이리스트 이상:\n%s", m)
 	}
+	if !strings.Contains(m, "RESOLUTION=1280x720") || !strings.Contains(m, "RESOLUTION=854x480") {
+		t.Fatalf("해상도 표기 이상:\n%s", m)
+	}
 	if _, err := os.Stat(filepath.Join(out, "720p_000.ts")); err != nil {
 		t.Fatal(err)
 	}
@@ -75,13 +78,13 @@ func TestQueueETA(t *testing.T) {
 }
 
 func TestBuildArgsHybridEncoders(t *testing.T) {
-	args := strings.Join(buildArgs("in.mp4", "out", probeInfo{height: 1080, hasAudio: true}, true), " ")
-	for _, want := range []string{"-c:v:0 h264_nvenc", "-c:v:1 h264_nvenc", "-c:v:2 libx264"} {
+	for i, want := range []string{"-c:v h264_nvenc", "-c:v h264_nvenc", "-c:v libx264"} {
+		args := strings.Join(buildArgs("in.mp4", "out", renditions[i], true, true), " ")
 		if !strings.Contains(args, want) {
-			t.Fatalf("%q 없음: %s", want, args)
+			t.Fatalf("%dp: %q 없음: %s", renditions[i].height, want, args)
 		}
 	}
-	cpu := strings.Join(buildArgs("in.mp4", "out", probeInfo{height: 1080}, false), " ")
+	cpu := strings.Join(buildArgs("in.mp4", "out", renditions[0], true, false), " ")
 	if strings.Contains(cpu, "nvenc") {
 		t.Fatalf("GPU 없을 때 nvenc 사용: %s", cpu)
 	}
