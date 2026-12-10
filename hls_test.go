@@ -40,7 +40,7 @@ func TestConvertEndToEnd(t *testing.T) {
 		t.Fatalf("테스트 영상 생성 실패: %v %s", err, out)
 	}
 
-	out, err := convert(context.Background(), src, func(float64) {})
+	out, err := convert(context.Background(), src, func([]stage) {})
 	if err != nil {
 		t.Fatal(err)
 	}

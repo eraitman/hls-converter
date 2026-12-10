@@ -22,6 +22,7 @@ type item struct {
 	path     string
 	state    string // 대기 / 변환 중 / 완료 / 실패
 	progress float64
+	stages   []stage // 화질별 진행률(변환 시작 후 채워짐)
 	detail   string
 	started  time.Time
 	duration float64 // 영상 길이(초). 추가 시 ffprobe로 채움
@@ -87,13 +88,22 @@ func buildUI(ctx context.Context, w fyne.Window) {
 			name.Truncation = fyne.TextTruncateEllipsis
 			state := widget.NewLabel("")
 			info := container.NewBorder(nil, nil, nil, state, name)
-			return card(container.NewBorder(nil, newLineBar(), widget.NewIcon(theme.MediaVideoIcon()), nil, info))
+			stages := container.NewGridWithColumns(len(renditions))
+			for range renditions {
+				label := canvas.NewText("", colMuted)
+				label.TextSize = 11
+				stages.Add(container.NewVBox(label, newLineBar()))
+			}
+			bottom := container.NewVBox(newLineBar(), stages)
+			return card(container.NewBorder(nil, bottom, widget.NewIcon(theme.MediaVideoIcon()), nil, info))
 		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
 			it := items[i]
 			row := o.(*fyne.Container).Objects[1].(*fyne.Container).Objects[0].(*fyne.Container)
 			info := row.Objects[0].(*fyne.Container)
-			bar := row.Objects[1].(*fyne.Container)
+			bottom := row.Objects[1].(*fyne.Container)
+			bar := bottom.Objects[0].(*fyne.Container)
+			stages := bottom.Objects[1].(*fyne.Container)
 			name := info.Objects[0].(*widget.Label)
 			state := info.Objects[1].(*widget.Label)
 
@@ -112,6 +122,23 @@ func buildUI(ctx context.Context, w fyne.Window) {
 			state.SetText(text)
 			info.Refresh() // 상태 라벨 폭이 바뀌므로 행 레이아웃 재계산
 			setLineBar(bar, it.progress, barColor)
+			for j, o := range stages.Objects { // 화질별 세부 진행 바
+				cell := o.(*fyne.Container)
+				if j >= len(it.stages) {
+					cell.Hide()
+					continue
+				}
+				st := it.stages[j]
+				label := cell.Objects[0].(*canvas.Text)
+				label.Text = fmt.Sprintf("%s  %d%%", st.name, int(st.frac*100))
+				label.Refresh()
+				var c color.Color = colAccent
+				if st.frac >= 1 {
+					c = colSuccess
+				}
+				setLineBar(cell.Objects[1].(*fyne.Container), st.frac, c)
+				cell.Show()
+			}
 		})
 	list.OnSelected = func(i widget.ListItemID) { // 실패 항목을 누르면 오류 내용 표시
 		list.Unselect(i)
@@ -175,17 +202,20 @@ func buildUI(ctx context.Context, w fyne.Window) {
 					continue
 				}
 				fyne.Do(func() {
-					it.state, it.progress, it.detail, it.started = "변환 중", 0, "", time.Now()
+					it.state, it.progress, it.stages, it.detail, it.started = "변환 중", 0, nil, "", time.Now()
 					list.RefreshItem(i)
 				})
-				out, err := convert(ctx, it.path, func(p float64) {
-					fyne.Do(func() { it.progress = p; list.RefreshItem(i); updateSummary() })
+				out, err := convert(ctx, it.path, func(st []stage) {
+					fyne.Do(func() { it.stages, it.progress = st, slowest(st); list.RefreshItem(i); updateSummary() })
 				})
 				fyne.Do(func() {
 					if err != nil {
 						it.state, it.detail = "실패", err.Error()
 					} else {
 						it.state, it.progress, it.detail = "완료", 1, "출력 폴더: "+out
+						for j := range it.stages {
+							it.stages[j].frac = 1
+						}
 					}
 					refresh()
 				})
@@ -245,6 +275,15 @@ func setLineBar(c *fyne.Container, frac float64, col color.Color) {
 	c.Layout.(*lineBar).frac = frac
 	c.Objects[1].(*canvas.Rectangle).FillColor = col
 	c.Refresh()
+}
+
+// 화질들이 동시에 돌므로 파일 전체는 가장 느린 화질이 끝나야 끝난다.
+func slowest(st []stage) float64 {
+	p := 1.0
+	for _, s := range st {
+		p = min(p, s.frac)
+	}
+	return p
 }
 
 // 경과 시간과 진행률로 남은 시간을 추정한다. 초반(2% 미만)은 값이 튀므로 생략.

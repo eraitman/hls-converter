@@ -168,8 +168,16 @@ func probe(ctx context.Context, input string) (probeInfo, error) {
 	return info, nil
 }
 
-// input 옆에 확장자를 뺀 이름의 폴더를 만들고 HLS로 변환한다. onProgress는 0~1.
-func convert(ctx context.Context, input string, onProgress func(float64)) (string, error) {
+// 화질 하나의 진행 상황. frac은 0~1.
+type stage struct {
+	name string
+	frac float64
+}
+
+// input 옆에 확장자를 뺀 이름의 폴더를 만들고 HLS로 변환한다.
+// 화질마다 별도 ffmpeg를 동시에 실행한다(NVENC 화질이 x264 1080p와 겹쳐 돌아 전체 시간이 줄어든다).
+// onProgress는 화질별 진행률을 받으며, 여러 고루틴에서 호출될 수 있다.
+func convert(ctx context.Context, input string, onProgress func([]stage)) (string, error) {
 	info, err := probe(ctx, input)
 	if err != nil {
 		return "", err
@@ -181,15 +189,44 @@ func convert(ctx context.Context, input string, onProgress func(float64)) (strin
 
 	rs := pickRenditions(info.height)
 	gpu := nvencAvailable()
+	stages := make([]stage, len(rs))
 	for i, r := range rs {
-		err := runFFmpeg(ctx, buildArgs(input, outDir, r, info.hasAudio, gpu), func(t float64) {
-			if info.duration > 0 {
-				onProgress((float64(i) + min(t/info.duration, 1)) / float64(len(rs)))
+		stages[i].name = fmt.Sprintf("%dp", r.height)
+	}
+	ctx, cancel := context.WithCancel(ctx) // 한 화질이 실패하면 나머지도 중단
+	defer cancel()
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		firstErr error
+	)
+	for i, r := range rs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := runFFmpeg(ctx, buildArgs(input, outDir, r, info.hasAudio, gpu), func(t float64) {
+				if info.duration <= 0 {
+					return
+				}
+				mu.Lock()
+				stages[i].frac = min(t/info.duration, 1)
+				snap := append([]stage(nil), stages...)
+				mu.Unlock()
+				onProgress(snap)
+			})
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", stages[i].name, err)
+				}
+				mu.Unlock()
+				cancel()
 			}
-		})
-		if err != nil {
-			return "", err
-		}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return "", firstErr
 	}
 	if err := os.WriteFile(filepath.Join(outDir, "playlist.m3u8"), []byte(masterPlaylist(info, rs)), 0o644); err != nil {
 		return "", err
